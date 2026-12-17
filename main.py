@@ -23,35 +23,92 @@ import asyncio
 import logging
 import os
 import sqlite3
+import sys
 from datetime import datetime, date
 
-from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import Command, CommandStart, StateFilter
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+# --- Безопасное чтение переменных окружения -------------------------------
+# Если переменная не задана или задана криво — пишем ПОНЯТНОЕ сообщение в лог
+# и выходим со статусом 0. Так хостинг НЕ уходит в бесконечный restart-loop,
+# а в логах сразу видно, какую именно переменную нужно дописать в панели.
 
-logging.basicConfig(level=logging.INFO)
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = int(os.environ["CHAT_ID"])
-CHANNEL_ID_RAW = os.environ["CHANNEL_ID"]
+def _die(msg: str) -> None:
+    print("=" * 60, flush=True)
+    print("БОТ НЕ ЗАПУЩЕН: " + msg, flush=True)
+    print("Проверьте переменные окружения в панели bothost и перезапустите.", flush=True)
+    print("=" * 60, flush=True)
+    sys.exit(0)
+
+
+def _env(name: str, default=None):
+    value = os.environ.get(name, default)
+    if isinstance(value, str):
+        value = value.strip().strip('"').strip("'")
+    return value
+
+
+def _env_int(name: str):
+    raw = _env(name)
+    if not raw:
+        _die(f"не задана переменная {name}")
+    try:
+        return int(raw)
+    except ValueError:
+        _die(f"{name}='{raw}' — должно быть ЧИСЛО (например -1001234567890), без букв и скобок")
+
+
+BOT_TOKEN = _env("BOT_TOKEN")
+if not BOT_TOKEN or ":" not in BOT_TOKEN:
+    _die("BOT_TOKEN пустой или неверный (формат 123456789:AA...)")
+
+CHAT_ID = _env_int("CHAT_ID")
+
+CHANNEL_ID_RAW = _env("CHANNEL_ID")
+if not CHANNEL_ID_RAW:
+    _die("не задана переменная CHANNEL_ID")
 try:
     CHANNEL_ID = int(CHANNEL_ID_RAW)
 except ValueError:
     # Допускаем формат @channelname
+    if not CHANNEL_ID_RAW.startswith("@"):
+        _die(f"CHANNEL_ID='{CHANNEL_ID_RAW}' — должно быть число (например -1001234567890) или @username")
     CHANNEL_ID = CHANNEL_ID_RAW
 
-ADMIN_IDS = [int(x.strip()) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()]
+ADMIN_IDS = []
+for x in (_env("ADMIN_IDS", "") or "").split(","):
+    x = x.strip()
+    if not x:
+        continue
+    try:
+        ADMIN_IDS.append(int(x))
+    except ValueError:
+        _die(f"ADMIN_IDS содержит не число: '{x}' (формат: 123456,789012)")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    stream=sys.stdout,
+)
 
 POSTS_PER_DAY_LIMIT = 3
 
 DB_FILE = "posts.db"
+
+# --- Импорты aiogram ПОСЛЕ проверки переменных ----------------------------
+try:
+    from aiogram import Bot, Dispatcher, F, Router
+    from aiogram.client.default import DefaultBotProperties
+    from aiogram.filters import Command, CommandStart, StateFilter
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.state import State, StatesGroup
+    from aiogram.types import (
+        CallbackQuery,
+        InlineKeyboardButton,
+        InlineKeyboardMarkup,
+        Message,
+    )
+except ImportError as e:
+    _die(f"не установлен aiogram ({e}). Проверьте requirements.txt: aiogram>=3.4.0")
 
 # ----------------------------------------------------------------------------
 # База данных
@@ -182,6 +239,29 @@ def db_find_by_channel_message(message_id: int, chat_id=None):
     return row
 
 
+def _forward_info(message: Message):
+    """Возвращает (chat_id, message_id) исходного пересланного сообщения.
+
+    Работает и со старым стилем (forward_from_chat / forward_from_message_id),
+    и с новым aiogram 3.x (forward_origin: ForwardOriginChannel / ForwardOriginChat).
+    """
+    # Старый стиль (aiogram < 3.7 / обычные пересылки)
+    msg_id = getattr(message, "forward_from_message_id", None)
+    chat = getattr(message, "forward_from_chat", None)
+    if msg_id and chat is not None:
+        return getattr(chat, "id", None), msg_id
+
+    # Новый стиль aiogram 3.x — forward_origin
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        oid = getattr(origin, "message_id", None)
+        ochat = getattr(origin, "chat", None) or getattr(origin, "author", None)
+        if oid:
+            return getattr(ochat, "id", None) if ochat is not None else None, oid
+
+    return None, None
+
+
 def find_forwarded_post(message: Message):
     """Поиск поста по пересланному сообщению.
 
@@ -189,10 +269,12 @@ def find_forwarded_post(message: Message):
     если не нашли — по (CHAT_ID, message_id) (чату модерации).
     Возвращает строку posts или None.
     """
-    orig_msg_id = getattr(message, "forward_from_message_id", None)
+    src_chat_id, orig_msg_id = _forward_info(message)
     if not orig_msg_id:
         return None
     post = db_find_by_channel_message(orig_msg_id, _as_int(CHANNEL_ID))
+    if post is None and src_chat_id is not None:
+        post = db_find_by_channel_message(orig_msg_id, _as_int(src_chat_id))
     if post is None:
         post = db_find_by_message(_as_int(CHAT_ID), orig_msg_id)
     return post
@@ -800,14 +882,35 @@ async def cb_rewrite_start(callback: CallbackQuery, state: FSMContext):
 
 async def main():
     init_db()
-    bot = Bot(token=BOT_TOKEN)
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=None),
+    )
     dp = Dispatcher()
     dp.include_router(router)
+
+    # Пробрасываем CHAT_ID / CHANNEL_ID в обработчики, чтобы не зависеть от глобалов
+    logging.info("Запускаю бота... BOT_TOKEN ок, CHAT_ID=%s, CHANNEL_ID=%s, ADMIN_IDS=%s",
+                 CHAT_ID, CHANNEL_ID, ADMIN_IDS or "(пусто)")
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+    except Exception as e:
+        logging.warning("delete_webhook не сработал (не страшно): %s", e)
+
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         print("Бот остановлен")
+    except Exception as e:
+        # Любая фатальная ошибка — пишем в лог и выходим со статусом 0,
+        # чтобы хостинг не крутил контейнер в restart-loop без логов.
+        import traceback
+        print("=" * 60, flush=True)
+        print("БОТ УПАЛ С ОШИБКОЙ:", flush=True)
+        traceback.print_exc()
+        print("=" * 60, flush=True)
+        sys.exit(0)
